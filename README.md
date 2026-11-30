@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:4f7cff,100:6366f1&height=180&section=header&text=YU%20AutoSolver&fontSize=52&fontColor=ffffff&fontAlignY=38&desc=%D0%A3%D0%BC%D0%BD%D0%BE%D0%B5%20%D1%80%D0%B0%D1%81%D1%88%D0%B8%D1%80%D0%B5%D0%BD%D0%B8%D0%B5%20%D0%B4%D0%BB%D1%8F%20%D0%AF%D0%BD%D0%B4%D0%B5%D0%BA%D1%81%20%D0%A3%D1%87%D0%B5%D0%B1%D0%BD%D0%B8%D0%BA%D0%B0&descAlignY=62&descSize=17" width="100%" alt="YU AutoSolver Banner" />
+<img src="assets/banner.svg" width="100%" alt="YU AutoSolver Banner" />
 
 <p>
   <img src="https://img.shields.io/badge/Manifest-V3-4f7cff?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manifest V3" />
