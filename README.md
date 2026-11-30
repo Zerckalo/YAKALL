@@ -26,8 +26,7 @@
 <table>
   <tr>
     <td width="300" align="center">
-      <img src="assets/preview.png" height="400" alt="image" src="https://github.com/user-attachments/assets/61393b99-d404-4315-ae34-aa21703647df" />
-" width="270" alt="Интерфейс YU AutoSolver" />
+      <img src="assets/preview.png" width="270" alt="Интерфейс YU AutoSolver" />
     </td>
     <td>
       <h3>Тёмная тема и всё под рукой</h3>
