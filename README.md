@@ -78,7 +78,7 @@
    - Яндекс Браузер: `browser://extensions`
 3. Включите **«Режим разработчика»** (переключатель в правом верхнем углу).
 4. Нажмите **«Загрузить распакованное расширение»** (*Load unpacked*) и выберите папку **`ya-autosolver`**.
-5. Откройте любое задание на [education.yandex.ru](https://education.yandex.ru/) и настройте расширение.
+5. Откройте любое задание на [education.yandex.ru](https://education.yandex.ru/uchebnik) и настройте расширение.
 
 ---
 
