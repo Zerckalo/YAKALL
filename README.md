@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="300" align="center">
-      <img src="<img width="281" height="400" alt="image" src="https://github.com/user-attachments/assets/61393b99-d404-4315-ae34-aa21703647df" />
+      <img src="assets/preview.png" height="400" alt="image" src="https://github.com/user-attachments/assets/61393b99-d404-4315-ae34-aa21703647df" />
 " width="270" alt="Интерфейс YU AutoSolver" />
     </td>
     <td>
