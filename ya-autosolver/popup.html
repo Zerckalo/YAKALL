@@ -3,59 +3,298 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { font-family: sans-serif; width: 300px; padding: 10px; margin: 0; }
-    label { display: block; margin-top: 8px; font-size: 12px; }
-    .chk { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-    input[type="text"], input[type="password"] {
-      width: 100%;
+    * {
       box-sizing: border-box;
-      margin-top: 2px;
-      padding: 5px;
-      font-size: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    button {
-      margin-top: 8px;
-      width: 100%;
-      padding: 7px;
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0f1117;
+      color: #eef1f8;
+      width: 292px;
+      user-select: none;
+    }
+    .wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 11px 12px;
+      background: #0f1117;
+    }
+
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+      transition: background 0.2s, box-shadow 0.2s;
+    }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
+    .dot.busy { background: #60a5fa; box-shadow: 0 0 8px rgba(96, 165, 250, 0.9); animation: pulse 1.1s infinite; }
+    .dot.err { background: #ef4444; box-shadow: 0 0 8px rgba(239, 68, 68, 0.8); }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+    .brand {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .icon-btn {
+      border: none;
+      background: rgba(255, 255, 255, 0.08);
+      color: #cbd5e1;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
       cursor: pointer;
-      border-radius: 4px;
-      font-size: 12px;
+      font-size: 13px;
+      line-height: 1;
+      display: grid;
+      place-items: center;
+      transition: background 0.15s, color 0.15s;
     }
-    #save { background: #f0f0f0; border: 1px solid #ccc; color: #222; }
-    #solveNow { background: #1976d2; color: #fff; border: none; font-weight: bold; }
-    #status { margin-top: 6px; font-size: 11px; color: #2e7d32; min-height: 14px; }
+    .icon-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+    .icon-btn.active { background: rgba(79, 124, 255, 0.35); color: #dbeafe; }
+
+    .status {
+      font-size: 11.5px;
+      color: #9aa3b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .actions {
+      display: flex;
+      gap: 6px;
+    }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: filter 0.15s, background 0.15s;
+    }
+    .btn-solve {
+      flex: 1;
+      background: linear-gradient(135deg, #4f7cff, #6366f1);
+      color: #fff;
+    }
+    .btn-solve:hover { filter: brightness(1.1); }
+    .btn-solve:disabled { opacity: 0.55; cursor: wait; }
+    .btn-auto {
+      background: #232838;
+      color: #9aa3b8;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .btn-auto.on {
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.4);
+    }
+
+    .settings-panel {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 9px;
+      margin-top: 2px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .wrap.settings-open .settings-panel { display: flex; }
+
+    .chk-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #d6dceb;
+      cursor: pointer;
+    }
+    .mini-toggle {
+      position: relative;
+      width: 32px;
+      height: 18px;
+      flex-shrink: 0;
+    }
+    .mini-toggle input { opacity: 0; width: 0; height: 0; position: absolute; }
+    .mini-slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: #2b3245;
+      transition: background 0.18s;
+    }
+    .mini-slider::before {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #e2e8f0;
+      transition: transform 0.18s;
+    }
+    .mini-toggle input:checked + .mini-slider { background: #4f7cff; }
+    .mini-toggle input:checked + .mini-slider::before { transform: translateX(14px); background: #fff; }
+
+    .presets {
+      display: flex;
+      gap: 6px;
+    }
+    .preset-btn {
+      flex: 1;
+      padding: 5px 6px;
+      border-radius: 6px;
+      border: 1px solid #262c3d;
+      background: #141824;
+      color: #8b93a7;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .preset-btn:hover { color: #eef1f8; border-color: #3d4760; }
+    .preset-btn.active {
+      border-color: rgba(79, 124, 255, 0.7);
+      background: rgba(79, 124, 255, 0.16);
+      color: #dbeafe;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .field label {
+      font-size: 11px;
+      color: #8b93a7;
+    }
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .field input {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid #262c3d;
+      background: #141824;
+      color: #eef1f8;
+      font-size: 11.5px;
+      outline: none;
+      user-select: text;
+    }
+    .field input:focus { border-color: #4f7cff; }
+    .input-wrap.has-eye input { padding-right: 30px; }
+    .eye-btn {
+      position: absolute;
+      right: 3px;
+      width: 24px;
+      height: 24px;
+      border: none;
+      background: transparent;
+      color: #8b93a7;
+      cursor: pointer;
+      border-radius: 5px;
+      font-size: 12px;
+      display: grid;
+      place-items: center;
+    }
+    .eye-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+
+    .btn-save {
+      width: 100%;
+      padding: 7px 8px;
+      border-radius: 7px;
+      border: 1px solid #2b3245;
+      background: #1f2433;
+      color: #eef1f8;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-save:hover { background: #293045; }
   </style>
 </head>
 <body>
-  <label class="chk">
-    <input type="checkbox" id="enabled" />
-    <span>Включить авто-решение</span>
-  </label>
-  <label class="chk">
-    <input type="checkbox" id="autoSubmit" />
-    <span>Нажимать «Ответить» автоматически</span>
-  </label>
-  <label class="chk">
-    <input type="checkbox" id="autoNext" />
-    <span>Автопереход «Дальше»</span>
-  </label>
+  <div class="wrap" id="wrap">
+    <div class="top">
+      <div class="left">
+        <span class="dot" id="dot"></span>
+        <span class="brand">YU AutoSolver</span>
+      </div>
+      <button class="icon-btn" id="settingsBtn" title="Настройки API и режимов">⚙</button>
+    </div>
 
-  <label>
-    API URL:
-    <input type="text" id="apiUrl" />
-  </label>
-  <label>
-    Model:
-    <input type="text" id="model" />
-  </label>
-  <label>
-    API Key:
-    <input type="password" id="apiKey" placeholder="Вставь ключ вручную" />
-  </label>
+    <div class="status" id="status">Готов к работе</div>
 
-  <button id="save">Сохранить</button>
-  <button id="solveNow">Решить текущую страницу</button>
-  <div id="status"></div>
+    <div class="actions">
+      <button class="btn btn-solve" id="solveNow">Решить</button>
+      <button class="btn btn-auto" id="autoBtn">Авто: выкл</button>
+    </div>
+
+    <div class="settings-panel" id="settingsPanel">
+      <label class="chk-row">
+        <span>Нажимать «Ответить»</span>
+        <span class="mini-toggle">
+          <input type="checkbox" id="autoSubmit" />
+          <span class="mini-slider"></span>
+        </span>
+      </label>
+      <label class="chk-row">
+        <span>Автопереход «Дальше»</span>
+        <span class="mini-toggle">
+          <input type="checkbox" id="autoNext" />
+          <span class="mini-slider"></span>
+        </span>
+      </label>
+
+      <div class="presets">
+        <button type="button" class="preset-btn" id="presetProxy">Прокси (без VPN)</button>
+        <button type="button" class="preset-btn" id="presetDirect">Google (с VPN)</button>
+      </div>
+
+      <div class="field">
+        <label for="apiUrl">API URL</label>
+        <input type="text" id="apiUrl" spellcheck="false" />
+      </div>
+
+      <div class="field">
+        <label for="model">Модель</label>
+        <input type="text" id="model" spellcheck="false" />
+      </div>
+
+      <div class="field">
+        <label for="apiKey">API Key</label>
+        <div class="input-wrap has-eye">
+          <input type="password" id="apiKey" placeholder="Вставь ключ вручную" spellcheck="false" />
+          <button type="button" class="eye-btn" id="eyeBtn" title="Показать/скрыть ключ">👁</button>
+        </div>
+      </div>
+
+      <button type="button" class="btn-save" id="save">Сохранить настройки</button>
+    </div>
+  </div>
 
   <script src="popup.js"></script>
 </body>

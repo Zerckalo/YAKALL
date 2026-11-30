@@ -4,4 +4,3 @@ https://generativelanguage.googleapis.com/v1beta/openai/chat/completions - на�
 
 Model: gemini-3.5-flash-lite
 
-
