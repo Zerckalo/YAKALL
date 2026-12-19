@@ -7,6 +7,8 @@ const SITE_CONFIG = {
   markerMacaroni: "problem-block_marker-type_macaroni",
   markerDragImage: "problem-block_marker-type_dragimage",
   markerPolylines: "problem-block_marker-type_polylines",
+  markerChooseImage: "problem-block_marker-type_chooseimage",
+  markerDiskUrl: "problem-block_marker-type_diskurl",
   inlineField: ".inline-input_type_field",
   inlineSelect: ".inline-input_type_choice .select",
   choiceOption: "label.marker__option",
@@ -17,17 +19,22 @@ const SITE_CONFIG = {
   dragWidget: ".marker.marker_type_dragimage",
   dragBg: "img.marker-dragimage__background",
   dragFields: ".marker-dragimage__field",
-  dragChoices: "img.marker-dragimage__choice",
+  dragChoices: "img.marker-dragimage__choice, span.marker-dragimage__choice, .marker-dragimage__choice",
   dragInAnswerClass: "marker-dragimage__choice_in-answer",
   dragUserAnswerClass: "marker-dragimage__user-answer",
   dragDisabledClass: "marker-dragimage__choice_disabled",
   polyWidget: ".marker.marker_type_polylines",
   polyBg: "img.marker-polylines__background",
   polyAreas: "rect.marker-polylines__hit-area-rect",
+  chooseImageWidget: ".MarkerChooseImage, .marker.marker_type_chooseimage",
+  chooseImageBg: "img.MarkerChooseImage-Background",
+  chooseImageHitArea: "label.HitArea.MarkerChooseImage-HitArea",
   lessonBar: ".lesson-bar__plate",
   retryBtnSpan: "#problemBar\\.tryOnceAgain",
   availableAttemptBadge: ".attempts-counter__badge_status_available"
 };
+
+const FIELD_MATCH_TOLERANCE_PX = 28;
 
 const DRAG_TUNING = {
   minSteps: 12,
@@ -53,6 +60,28 @@ const MAX_ERROR_RETRIES = 2;
 let lastSolvedSignature = null;
 let lastPathname = location.pathname;
 let isSolving = false;
+let pendingForceRun = false;
+let forceRetryConsumed = false;
+let pageContinueClicks = 0;
+
+window.__yaAutosolverState = {
+  running: false,
+  done: false,
+  lastStatus: "",
+  lastError: null
+};
+
+function publishState() {
+  const snapshot = { ...window.__yaAutosolverState };
+  try {
+    document.documentElement.dataset.yaAutosolverState = JSON.stringify(snapshot);
+  } catch {}
+  document.dispatchEvent(
+    new CustomEvent("ya-autosolver:state", {
+      detail: snapshot
+    })
+  );
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -100,8 +129,17 @@ function getStaticPageSignature(totalWidgets) {
 // ПЕРЕДАЧА СТАТУСА В POPUP ЧЕРЕЗ CHROME.STORAGE
 // =========================================================================
 const hudApi = {
-  init() {},
   setStatus(text, mode = "idle") {
+    if (mode === "idle" && text === "Готов к работе" && window.__yaAutosolverState.lastError) {
+      return;
+    }
+    window.__yaAutosolverState.lastStatus = String(text || "");
+    if (mode === "ok" || mode === "idle") {
+      window.__yaAutosolverState.lastError = null;
+    } else if (mode === "err" || mode === "error") {
+      window.__yaAutosolverState.lastError = String(text || "");
+    }
+    publishState();
     chrome.storage.local.set({
       solverStatus: { text, mode, ts: Date.now() }
     });
@@ -127,6 +165,248 @@ function findNextButton() {
   return findBarButton(["дальше", "далее", "продолжить", "следующ"]);
 }
 
+function hasClosedSpoilers(rootEl = document) {
+  return Boolean(rootEl.querySelector(".spoiler__content_closed"));
+}
+
+async function openAllClosedSpoilers(rootEl = document) {
+  const closed = Array.from(rootEl.querySelectorAll(".spoiler__content_closed"));
+  if (!closed.length) return 0;
+  let opened = 0;
+  for (const content of closed) {
+    const spoiler = content.closest(".spoiler");
+    const caption = spoiler?.querySelector(".spoiler__caption");
+    if (caption) {
+      dispatchFullClick(caption);
+      await sleep(250);
+    }
+    if (content.classList.contains("spoiler__content_closed")) {
+      content.classList.remove("spoiler__content_closed");
+    }
+    opened++;
+  }
+  return opened;
+}
+
+function detectCodeMirrors() {
+  // 1. Сначала ищем CodeMirror 6 (.cm-editor) — на нём сделан главный редактор решения
+  const cm6List = Array.from(document.querySelectorAll(".cm-editor")).filter((el) => {
+    const content = el.querySelector(".cm-content");
+    if (!content) return false;
+    if (content.getAttribute("contenteditable") === "false") return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 120 && r.height >= 80;
+  });
+
+  if (cm6List.length > 0) {
+    cm6List.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+    const el = cm6List[0];
+    const contentEl = el.querySelector(".cm-content");
+    return [
+      {
+        index: 0,
+        kind: "cm6",
+        cmEl: el,
+        contentEl,
+        wrapperEl: el.parentElement || el,
+        textarea: null,
+        langClass: "",
+        initialCode: getCodeMirrorValue({ kind: "cm6", cmEl: el, contentEl })
+      }
+    ];
+  }
+
+  // 2. Fallback: CodeMirror 5 (.CodeMirror), если попалась старая задача
+  const all = Array.from(document.querySelectorAll(".CodeMirror"));
+  const editable = all.filter((cmEl) => {
+    const inst = cmEl.CodeMirror || cmEl.parentElement?.CodeMirror || null;
+    if (inst && typeof inst.getOption === "function") {
+      try {
+        if (inst.getOption("readOnly")) return false;
+      } catch {}
+    }
+    const cls = `${cmEl.className || ""} ${cmEl.parentElement?.className || ""}`;
+    if (/readonly|read-only|disabled/i.test(cls)) return false;
+
+    const r = cmEl.getBoundingClientRect();
+    return r.width >= 120 && r.height >= 80;
+  });
+
+  const list = editable.length > 0 ? editable : all;
+  list.sort((a, b) => {
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    return rb.width * rb.height - ra.width * ra.height;
+  });
+
+  const targetList = list.length > 1 ? [list[0]] : list;
+  return targetList
+    .map((cmEl, index) => {
+      const wrapperEl = cmEl.closest(".react-codemirror2") || cmEl.parentElement || cmEl;
+      const langMatch = `${wrapperEl.className || ""} ${cmEl.className || ""}`.match(/lang-[a-z0-9_-]+/i);
+      return {
+        index,
+        kind: "cm5",
+        cmEl,
+        contentEl: null,
+        wrapperEl,
+        textarea: cmEl.querySelector("textarea") || wrapperEl.querySelector("textarea"),
+        langClass: langMatch ? langMatch[0] : "",
+        initialCode: ""
+      };
+    })
+    .map((ed) => ({ ...ed, initialCode: getCodeMirrorValue(ed) }));
+}
+
+function getCodeMirrorValue(ed) {
+  if (ed.kind === "cm6") {
+    const content = ed.contentEl || ed.cmEl?.querySelector(".cm-content");
+    if (!content) return "";
+    const lines = Array.from(content.querySelectorAll(".cm-line"));
+    if (lines.length) {
+      return lines.map((n) => (n.textContent || "").replace(/\u200b/g, "")).join("\n");
+    }
+    return (content.innerText || "").replace(/\u200b/g, "");
+  }
+
+  const inst = ed.cmEl?.CodeMirror || ed.wrapperEl?.CodeMirror || null;
+  if (inst && typeof inst.getValue === "function") {
+    try { return String(inst.getValue() ?? ""); } catch {}
+  }
+  if (ed.textarea && typeof ed.textarea.value === "string" && ed.textarea.value) {
+    return ed.textarea.value;
+  }
+  const linesEl = ed.cmEl?.querySelector(".CodeMirror-lines");
+  if (linesEl) {
+    const lineNodes = Array.from(linesEl.querySelectorAll(".CodeMirror-line"));
+    if (lineNodes.length) {
+      return lineNodes.map((n) => (n.textContent || "").replace(/\u200b/g, "")).join("\n");
+    }
+    return (linesEl.innerText || "").replace(/\u200b/g, "");
+  }
+  return "";
+}
+
+async function typeTextIntoCm6(content, targetCode) {
+  content.focus();
+  await sleep(60);
+
+  // Полностью выделяем и очищаем старый текст перед набором
+  const sel = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(content);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  document.execCommand("delete", false, null);
+  await sleep(60);
+
+  // Печатаем по 1–2 символа с имитацией нажатий клавиш (без Backspace в конце)
+  const chars = Array.from(targetCode);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const keyName = ch === "\n" ? "Enter" : ch;
+    const keyCode = ch === "\n" ? 13 : ch.charCodeAt(0);
+
+    content.dispatchEvent(
+      new KeyboardEvent("keydown", { key: keyName, keyCode, bubbles: true, cancelable: true })
+    );
+    document.execCommand("insertText", false, ch);
+    content.dispatchEvent(
+      new KeyboardEvent("keyup", { key: keyName, keyCode, bubbles: true, cancelable: true })
+    );
+
+    // Небольшая пауза между символами для естественного ввода
+    await sleep(ch === "\n" ? 35 : 15 + Math.floor(Math.random() * 15));
+  }
+}
+
+async function applyCodeEditors(parsed, codeMap) {
+  if (!parsed.codeEditors?.length) return;
+  for (const ed of parsed.codeEditors) {
+    const targetCode = codeMap?.[String(ed.index)];
+    if (typeof targetCode !== "string" || !targetCode.trim()) {
+      window.__yaAutosolverState.lastError = "code_editor_no_answer";
+      window.__yaAutosolverState.done = false;
+      publishState();
+      continue;
+    }
+
+    const expected = targetCode.trimEnd();
+    let applied = false;
+
+    for (let attempt = 0; attempt < 2 && !applied; attempt++) {
+      if (ed.kind === "cm6") {
+        const content = ed.contentEl || ed.cmEl?.querySelector(".cm-content");
+        if (content) {
+          ed.cmEl.scrollIntoView({ behavior: "instant", block: "center" });
+          content.click();
+          content.focus();
+          await sleep(60);
+
+          if (attempt === 0) {
+            await typeTextIntoCm6(content, targetCode);
+          } else {
+            // Запасной вариант: полное выделение и чистая замена без удаления последнего символа
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(content);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.execCommand("insertText", false, targetCode);
+          }
+        }
+      } else {
+        const inst = ed.cmEl?.CodeMirror || ed.wrapperEl?.CodeMirror || null;
+        if (inst && typeof inst.setValue === "function") {
+          try {
+            inst.setValue(targetCode);
+            if (typeof inst.focus === "function") inst.focus();
+          } catch {}
+        } else {
+          const focusTarget = ed.textarea || ed.cmEl;
+          focusTarget?.focus?.();
+          try {
+            document.execCommand("selectAll", false, null);
+            document.execCommand("insertText", false, targetCode);
+          } catch {}
+        }
+      }
+
+      await sleep(180);
+      applied = getCodeMirrorValue(ed).trimEnd() === expected;
+    }
+
+    if (!applied) {
+      window.__yaAutosolverState.lastError = "code_editor_apply_failed";
+      window.__yaAutosolverState.done = false;
+      publishState();
+    } else {
+      ed.wrapperEl.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.wrapperEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+}
+
+function findPageContinueButton() {
+  const candidates = Array.from(document.querySelectorAll("button, [role='button']"));
+  for (const el of candidates) {
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+    if (el.closest(`${SITE_CONFIG.lessonBar}, [class*="paginator"], [class*="pagination"]`)) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const text = cleanText(el.innerText || el.textContent || "");
+    if (!text || /^ответить$/i.test(text)) continue;
+    if (/продолжить|дальше|далее|следующ/i.test(text)) return el;
+  }
+  return null;
+}
+
 function findRetryButton() {
   const bar = document.querySelector(SITE_CONFIG.lessonBar);
   if (!bar) return null;
@@ -136,9 +416,18 @@ function findRetryButton() {
 }
 
 function getRemainingAttempts() {
+  const a11yEl =
+    document.querySelector(".attempts-counter .A11yHidden") ||
+    document.querySelector(`${SITE_CONFIG.lessonBar} .A11yHidden`);
+  if (a11yEl) {
+    const m = (a11yEl.textContent || "").match(/Осталось\s+(\d+)/i);
+    if (m) return Number(m[1]);
+  }
   const bar = document.querySelector(SITE_CONFIG.lessonBar);
   if (!bar) return 0;
-  return bar.querySelectorAll(SITE_CONFIG.availableAttemptBadge).length;
+  return bar.querySelectorAll(
+    `${SITE_CONFIG.availableAttemptBadge}, .attempts-counter__badge_status_active`
+  ).length;
 }
 
 // --- Вспомогательные функции для dragimage ---
@@ -180,25 +469,51 @@ function getSortedDragFields(dragWidget) {
 }
 
 function isDragTilePlaced(el, dragWidget = null) {
-  if (el.classList.contains(SITE_CONFIG.dragInAnswerClass)) return true;
-  if (!el.classList.contains(SITE_CONFIG.dragUserAnswerClass)) return false;
-
+  // Позиция важнее классов: копии в стопках лотка могут иметь in-answer,
+  // но фактически свободны, пока их центр не совпал с полем.
   const widget = dragWidget || el.closest(SITE_CONFIG.dragWidget);
-  if (!widget) return true;
+  if (!widget) return el.classList.contains(SITE_CONFIG.dragInAnswerClass);
   const r = el.getBoundingClientRect();
   const cx = r.left + r.width / 2;
   const cy = r.top + r.height / 2;
   const fields = Array.from(widget.querySelectorAll(SITE_CONFIG.dragFields));
   return fields.some((f) => {
     const fc = getFieldCenter(f);
-    return Math.hypot(cx - fc.x, cy - fc.y) <= 28;
+    return Math.hypot(cx - fc.x, cy - fc.y) <= FIELD_MATCH_TOLERANCE_PX;
   });
+}
+
+function isLockedExampleDragTile(el, dragWidget) {
+  // Пример системы на поле: in-answer стоит на поле, но это не ответ пользователя.
+  return (
+    el.classList.contains(SITE_CONFIG.dragInAnswerClass) &&
+    !el.classList.contains(SITE_CONFIG.dragUserAnswerClass) &&
+    isDragTilePlaced(el, dragWidget)
+  );
+}
+
+function getLockedDragFieldIndices(dragWidget, sortedFields) {
+  const locked = new Set();
+  const tiles = Array.from(dragWidget.querySelectorAll(SITE_CONFIG.dragChoices));
+  sortedFields.forEach((fieldEl, idx) => {
+    const fc = getFieldCenter(fieldEl);
+    const hasExample = tiles.some((el) => {
+      if (!isLockedExampleDragTile(el, dragWidget)) return false;
+      const r = el.getBoundingClientRect();
+      return Math.hypot(r.left + r.width / 2 - fc.x, r.top + r.height / 2 - fc.y) <= FIELD_MATCH_TOLERANCE_PX;
+    });
+    if (hasExample) locked.add(idx);
+  });
+  return locked;
 }
 
 function getUnlockedPlacedDragTiles(dragWidget) {
   if (isElementLockedCorrect(dragWidget)) return [];
   return Array.from(dragWidget.querySelectorAll(SITE_CONFIG.dragChoices)).filter(
-    (el) => isChoiceInteractable(el) && isDragTilePlaced(el, dragWidget)
+    (el) =>
+      isChoiceInteractable(el) &&
+      isDragTilePlaced(el, dragWidget) &&
+      !isLockedExampleDragTile(el, dragWidget)
   );
 }
 
@@ -312,9 +627,12 @@ function getUniqueTrayChoices(dragWidget) {
     const left = r.left - wRect.left;
     const top = r.top - wRect.top;
     const src = el.getAttribute("src") || "";
+    const text = cleanText(el.textContent);
 
     const existing = stacks.find(
-      (s) => Math.hypot(s.left - left, s.top - top) < 10 && (!src || s.src === src)
+      (s) =>
+        Math.hypot(s.left - left, s.top - top) < 10 &&
+        ((src && s.src === src) || (text && s.text === text) || (!src && !text))
     );
     if (existing) {
       existing.el = el;
@@ -322,7 +640,7 @@ function getUniqueTrayChoices(dragWidget) {
       existing.height = r.height;
       existing.count += 1;
     } else {
-      stacks.push({ el, left, top, width: r.width, height: r.height, src, count: 1 });
+      stacks.push({ el, left, top, width: r.width, height: r.height, src, text, count: 1 });
     }
   }
 
@@ -369,7 +687,9 @@ async function rasterizeImgToDataUrl(img) {
 async function renderDragWidgetToDataUrl(dragWidget, fields, trayItems) {
   const bgImg = dragWidget.querySelector(SITE_CONFIG.dragBg);
   if (bgImg) await waitForImage(bgImg);
-  for (const item of trayItems) await waitForImage(item.el);
+  for (const item of trayItems) {
+    if (item.el.tagName === "IMG") await waitForImage(item.el);
+  }
 
   const wRect = dragWidget.getBoundingClientRect();
   const w = Math.round(wRect.width);
@@ -414,24 +734,41 @@ async function renderDragWidgetToDataUrl(dragWidget, fields, trayItems) {
 
     trayItems.forEach((item) => {
       const r = item.el.getBoundingClientRect();
-      ctx.drawImage(item.el, item.left, item.top, r.width, r.height);
+      if (item.el.tagName === "IMG") {
+        ctx.drawImage(item.el, item.left, item.top, r.width, r.height);
+      } else {
+        ctx.save();
+        ctx.fillStyle = "#f2f2f7";
+        ctx.strokeStyle = "#34c759";
+        ctx.lineWidth = 2;
+        ctx.fillRect(item.left, item.top, r.width, r.height);
+        ctx.strokeRect(item.left, item.top, r.width, r.height);
+        ctx.fillStyle = "#111111";
+        ctx.font = "14px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(item.text || item.el.textContent || "", item.left + r.width / 2, item.top + r.height / 2, Math.max(10, r.width - 8));
+        ctx.restore();
+      }
     });
 
+    const lockedFieldIdx = getLockedDragFieldIndices(dragWidget, fields);
     fields.forEach((f, idx) => {
       const fc = getFieldCenter(f);
       const cx = fc.x - wRect.left;
       const cy = fc.y - wRect.top;
       const x = cx - slotW / 2;
       const y = cy - slotH / 2;
+      const isLockedField = lockedFieldIdx.has(idx);
 
       ctx.save();
-      ctx.strokeStyle = "rgba(211, 47, 47, 0.9)";
+      ctx.strokeStyle = isLockedField ? "rgba(142, 142, 147, 0.9)" : "rgba(211, 47, 47, 0.9)";
       ctx.lineWidth = 1.5;
       ctx.setLineDash([3, 2]);
       ctx.strokeRect(x, y, slotW, slotH);
       ctx.restore();
 
-      drawBadge(x + 1, y + 1, `F${idx}`, "#c62828");
+      drawBadge(x + 1, y + 1, isLockedField ? `F${idx} locked` : `F${idx}`, isLockedField ? "#8e8e93" : "#c62828");
     });
 
     trayItems.forEach((item, idx) => {
@@ -545,6 +882,60 @@ async function renderPolyWidgetToDataUrl(polyWidget, areas) {
   }
 }
 
+async function renderChooseImageWidgetToDataUrl(widget, hitAreas) {
+  const bgImg = widget.querySelector(SITE_CONFIG.chooseImageBg);
+  if (bgImg) await waitForImage(bgImg);
+
+  const wRect = widget.getBoundingClientRect();
+  const w = Math.round(wRect.width || bgImg?.naturalWidth || 640);
+  const h = Math.round(wRect.height || bgImg?.naturalHeight || 360);
+  if (w < 20 || h < 20) return null;
+
+  const scale = Math.min(2, 1200 / Math.max(w, h));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.scale(scale, scale);
+
+  try {
+    if (bgImg && bgImg.complete && bgImg.naturalWidth > 0) {
+      ctx.drawImage(bgImg, 0, 0, w, h);
+    }
+
+    hitAreas.forEach((label, idx) => {
+      const r = label.getBoundingClientRect();
+      const x = r.left - wRect.left;
+      const y = r.top - wRect.top;
+
+      ctx.save();
+      ctx.strokeStyle = "#1565c0";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, Math.max(12, r.width), Math.max(12, r.height));
+
+      const text = `H${idx}`;
+      ctx.font = "bold 11px monospace";
+      const tw = ctx.measureText(text).width + 6;
+      const bx = x;
+      const by = Math.max(0, y - 13);
+
+      ctx.fillStyle = "#1565c0";
+      ctx.fillRect(bx, by, tw, 13);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(text, bx + 3, by + 10);
+      ctx.restore();
+    });
+
+    return canvas.toDataURL("image/jpeg", 0.92);
+  } catch (err) {
+    console.warn("[YU-AutoSolver] Не удалось отрисовать chooseimage на canvas:", err);
+    return null;
+  }
+}
+
 // --- Сбор всей страницы в единую структуру ---
 function serializeInlineNode(node, ctx) {
   if (node.nodeType === Node.TEXT_NODE) {
@@ -647,6 +1038,9 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
     macaroni: [],
     drags: [],
     polylines: [],
+    chooseImages: [],
+    codeEditors: [],
+    diskUrls: [],
     pendingImages: [],
     images: [],
     promptLines: []
@@ -755,15 +1149,22 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
       const choiceOrigins = trayItems.map((u) => ({
         el: u.el,
         src: u.src,
+        text: u.text || "",
         left: u.left,
         top: u.top,
         width: u.width,
         height: u.height,
         count: u.count
       }));
-      ctx.drags.push({ widget: dragWidget, fields, choiceOrigins, locked: false });
+      const lockedFieldIdx = getLockedDragFieldIndices(dragWidget, fields);
+      const freeFieldList = fields.map((_, i) => i).filter((i) => !lockedFieldIdx.has(i));
+      const lockedFieldList = [...lockedFieldIdx];
+      ctx.drags.push({ widget: dragWidget, fields, choiceOrigins, locked: false, lockedFieldIdx });
 
       if (trayItems.length === 0) {
+        window.__yaAutosolverState.lastError = "dragimage_tray_empty";
+        window.__yaAutosolverState.done = false;
+        publishState();
         ctx.promptLines.push(`[DRAG_${id}] (нет доступных плиток в лотке)`);
         continue;
       }
@@ -773,10 +1174,13 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
         ctx.images.push({ label: `DRAG_${id}`, dataUrl });
       }
       const stackInfo = trayItems
-        .map((u, idx) => (u.count > 1 ? `C${idx} (стопка x${u.count})` : `C${idx}`))
+        .map((u, idx) => {
+          const base = u.count > 1 ? `C${idx} (стопка x${u.count})` : `C${idx}`;
+          return u.text ? `${base}="${u.text}"` : base;
+        })
         .join(", ");
       ctx.promptLines.push(
-        `[DRAG_${id}] Визуальное перетаскивание (смотри изображение DRAG_${id}; красные слоты F0..F${fields.length - 1}, синие плитки: ${stackInfo}; плитки из стопки можно использовать несколько раз).`
+        `[DRAG_${id}] Визуальное перетаскивание (смотри изображение DRAG_${id}; красные слоты F0..F${fields.length - 1}, свободные поля: ${freeFieldList.join(",") || "нет"}${lockedFieldList.length ? `; поля ${lockedFieldList.join(",")} уже заполнены примерами (locked) — НЕ клади туда плитки` : ""}, синие плитки: ${stackInfo}; плитки из стопки можно использовать несколько раз).`
       );
       continue;
     }
@@ -818,7 +1222,88 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
       ctx.promptLines.push(
         `[POLY_${id}] Соедини точки линиями (смотри изображение POLY_${id}; точки P0..P${areas.length - 1}: ${pointsDesc}). Верни массив пар индексов [[a, b], ...], где a и b — числа от 0 до ${areas.length - 1}.`
       );
+      continue;
     }
+
+    if (block.classList.contains(SITE_CONFIG.markerChooseImage)) {
+      const widget = block.querySelector(SITE_CONFIG.chooseImageWidget) || block;
+      const hitAreas = Array.from(widget.querySelectorAll(SITE_CONFIG.chooseImageHitArea));
+      if (hitAreas.length === 0) continue;
+
+      const locked = isElementLockedCorrect(widget);
+      const id = ctx.chooseImages.length;
+      ctx.chooseImages.push({ widget, hitAreas, locked });
+
+      if (locked) {
+        ctx.promptLines.push(`[CHOOSE_IMG_${id}] (УЖЕ ВЕРНО И ЗАБЛОКИРОВАНО, НЕ МЕНЯТЬ)`);
+        continue;
+      }
+
+      const dataUrl = await renderChooseImageWidgetToDataUrl(widget, hitAreas);
+      if (dataUrl) {
+        ctx.images.push({ label: `CHOOSE_IMG_${id}`, dataUrl });
+      }
+      ctx.promptLines.push(
+        `[CHOOSE_IMG_${id}] Выбери нужные области на картинке (смотри изображение CHOOSE_IMG_${id}; синие рамки H0..H${hitAreas.length - 1}). Верни массив индексов в поле "chooseImages".`
+      );
+      continue;
+    }
+
+    if (block.classList.contains(SITE_CONFIG.markerDiskUrl)) {
+      const id = ctx.diskUrls.length;
+      ctx.diskUrls.push({ block });
+      ctx.promptLines.push(
+        `[DISKURL_${id}] Требуется ссылка на реальный файл пользователя на Яндекс Диске — НЕ выдумывай ссылку.`
+      );
+    }
+  }
+
+  // Кодовые редакторы CodeMirror (вне problem-block, split-view уроки)
+  try {
+    const editors = detectCodeMirrors();
+    if (editors.length) {
+      const mainEl = document.querySelector("main") || document.body;
+      let pageText = mainEl ? cleanText(mainEl.innerText || "") : "";
+      for (const ed of editors) {
+        if (ed.initialCode) pageText = pageText.split(cleanText(ed.initialCode)).join(" ");
+      }
+      const h1 = cleanText(document.querySelector("h1")?.innerText || "");
+      const skipLine = /^(ответить|продолжить|дальше|далее|назад|\d+(\s*\d+)*|\.+)$/i;
+      const instruction = pageText
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s && !skipLine.test(s))
+        .join("\n")
+        .slice(0, 1500);
+      if (h1 || instruction) {
+        ctx.promptLines.unshift([h1, instruction].filter(Boolean).join("\n"));
+      }
+      for (const ed of editors) {
+        ctx.codeEditors.push(ed);
+        let extraInfo = "";
+        const allCm = Array.from(document.querySelectorAll(".CodeMirror"));
+        const testCms = allCm.filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width < 120 || r.height < 80;
+        });
+        if (testCms.length) {
+          const testTexts = testCms.map((el) => getCodeMirrorValue({ cmEl: el })).filter(Boolean);
+          if (testTexts.length) {
+            extraInfo += `\nТестовые данные / Ввод-вывод на странице:\n${testTexts.join("\n")}`;
+          }
+        }
+        const errPlacards = Array.from(document.querySelectorAll("[class*='error'], [class*='fail'], [class*='status'], .badge")).map(el => cleanText(el.innerText || "")).filter(t => /неверн|ошибк|fail|error/i.test(t));
+        if (errPlacards.length) {
+          extraInfo += `\nСтатус ошибки / Тест:\n${errPlacards.join("; ")}`;
+        }
+
+        ctx.promptLines.push(
+          `[CODE_${ed.index}] Редактор кода. Верни ПОЛНЫЙ исправленный код в codeEditors["${ed.index}"], сохранив нетронутые строки стартера как есть, без markdown-обёртки.${extraInfo}\nСтартовый код:\n${ed.initialCode}`
+        );
+      }
+    }
+  } catch (e) {
+    console.warn("[YU-AutoSolver] CodeMirror detect failed:", e);
   }
 
   for (const item of ctx.pendingImages) {
@@ -834,7 +1319,9 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
     ctx.choices.length +
     ctx.macaroni.length +
     ctx.drags.length +
-    ctx.polylines.length;
+    ctx.polylines.length +
+    ctx.chooseImages.length +
+    ctx.codeEditors.length;
 
   return {
     ...ctx,
@@ -847,12 +1334,17 @@ async function parseTaskPage(isRetry = false, prepareCleanBoard = false) {
 function setReactInputValue(el, value) {
   el.scrollIntoView({ behavior: "instant", block: "center" });
   el.focus();
+  const prevVal = el.value;
   const proto = el.tagName === "TEXTAREA"
     ? window.HTMLTextAreaElement.prototype
     : window.HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
   if (setter) setter.call(el, value);
   else el.value = value;
+  const tracker = el._valueTracker;
+  if (tracker && typeof tracker.setValue === "function") {
+    tracker.setValue(prevVal === String(value) ? "" : prevVal);
+  }
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
   el.blur();
@@ -1091,6 +1583,7 @@ async function fillPolylinesWidget(polyItem, pairs) {
       !s.classList.contains("marker-polylines__predefined-pins-visual")
   );
   const countShapes = () => (drawSvg ? drawSvg.querySelectorAll("path, line, polyline, circle").length : 0);
+  const initialCount = countShapes();
 
   for (const pair of pairs) {
     if (!Array.isArray(pair) || pair.length !== 2) continue;
@@ -1111,15 +1604,27 @@ async function fillPolylinesWidget(polyItem, pairs) {
 
     const before = countShapes();
 
-    await smoothMouseDrag(x1, y1, x2, y2, areaA.el);
-    await sleep(120);
-
-    if (!drawSvg || countShapes() <= before) {
-      dispatchFullClick(areaA.el);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt === 0) {
+        await smoothMouseDrag(x1, y1, x2, y2, areaA.el);
+      } else if (attempt === 1) {
+        dispatchFullClick(areaA.el);
+        await sleep(140);
+        dispatchFullClick(areaB.el);
+      } else {
+        await smoothMouseDrag(x1, y1, x2, y2, areaA.el, DRAG_TUNING, true);
+      }
       await sleep(140);
-      dispatchFullClick(areaB.el);
-      await sleep(160);
+      if (drawSvg && countShapes() > before) break;
+      if (!drawSvg) break;
     }
+  }
+
+  if (drawSvg && countShapes() <= initialCount) {
+    window.__yaAutosolverState.lastError = "polylines_not_drawn";
+    window.__yaAutosolverState.done = false;
+    publishState();
+    hudApi.setStatus("polylines_not_drawn", "err");
   }
 }
 
@@ -1135,7 +1640,9 @@ function findFreshChoiceAt(dragWidget, relOrigin) {
   const withMetrics = freeChoices.map((el, domOrder) => {
     const r = el.getBoundingClientRect();
     const dist = Math.hypot((r.left - wRect.left) - relOrigin.left, (r.top - wRect.top) - relOrigin.top);
-    const sameSrc = Boolean(relOrigin.src) && el.getAttribute("src") === relOrigin.src;
+    const sameSrc =
+      (Boolean(relOrigin.src) && el.getAttribute("src") === relOrigin.src) ||
+      (Boolean(relOrigin.text) && cleanText(el.textContent) === cleanText(relOrigin.text));
     return { el, domOrder, dist, sameSrc };
   });
 
@@ -1203,11 +1710,12 @@ async function fillDragWidget(dragItem, moves) {
     await clearDragUserAnswers(widget);
   }
 
+  const lockedFieldIdx = dragItem.lockedFieldIdx || getLockedDragFieldIndices(widget, fields);
   const dedupedByField = new Map();
   for (const m of moves) {
     const choiceIdx = parseIndex(m?.choice);
     const fieldIdx = parseIndex(m?.field);
-    if (choiceIdx >= 0 && fieldIdx >= 0) {
+    if (choiceIdx >= 0 && fieldIdx >= 0 && !lockedFieldIdx.has(fieldIdx)) {
       dedupedByField.set(fieldIdx, { choiceIdx, fieldIdx });
     }
   }
@@ -1262,6 +1770,46 @@ async function fillDragWidget(dragItem, moves) {
 
       console.warn(`[YU-AutoSolver] Плитка C${choiceIdx} -> F${fieldIdx} не встала точно, повтор (${attempt}/3)`);
       await sleep(140);
+    }
+  }
+
+  const missingFields = [...dedupedByField.values()]
+    .filter(({ fieldIdx }) => !findTileAtField(widget, fields, fieldIdx))
+    .map(({ fieldIdx }) => fieldIdx);
+  if (missingFields.length > 0) {
+    window.__yaAutosolverState.lastError = `dragimage_missing:${missingFields.join(",")}`;
+    window.__yaAutosolverState.done = false;
+    publishState();
+  }
+}
+
+async function fillChooseImageWidget(item, indices) {
+  if (item.locked || isElementLockedCorrect(item.widget)) return;
+  const arr = (Array.isArray(indices) ? indices : [indices]).map(parseIndex).filter((i) => i >= 0);
+
+  for (let i = 0; i < item.hitAreas.length; i++) {
+    const label = item.hitAreas[i];
+    const input = label.querySelector('input[type="checkbox"], input[type="radio"]');
+    const shouldCheck = arr.includes(i);
+    const getChecked = () =>
+      Boolean(input?.checked) || label.classList.contains("HitArea_status_checked");
+    let isChecked = getChecked();
+
+    if (shouldCheck !== isChecked && !isElementLockedCorrect(label)) {
+      label.scrollIntoView({ behavior: "instant", block: "center" });
+      await sleep(80);
+      for (let retry = 0; retry < 3; retry++) {
+        if (retry === 2 && input) input.click();
+        else dispatchFullClick(label);
+        await sleep(140);
+        isChecked = getChecked();
+        if (isChecked === shouldCheck) break;
+      }
+      if (getChecked() !== shouldCheck) {
+        window.__yaAutosolverState.lastError = `chooseimage_mismatch_${i}`;
+        window.__yaAutosolverState.done = false;
+        publishState();
+      }
     }
   }
 }
@@ -1321,18 +1869,38 @@ async function applyAnswers(parsed, ans) {
       }
     }
   }
+
+  if (ans.chooseImages && typeof ans.chooseImages === "object") {
+    for (const [k, indices] of Object.entries(ans.chooseImages)) {
+      const item = parsed.chooseImages[parseIndex(k)];
+      if (item && !item.locked) {
+        await fillChooseImageWidget(item, indices);
+      }
+    }
+  }
+
+  if (parsed.codeEditors?.length) {
+    await applyCodeEditors(parsed, ans.codeEditors);
+  }
 }
 
-async function waitForSubmitResult() {
+async function waitForSubmitResult(attemptsBefore) {
+  const prevAttempts = Number.isFinite(attemptsBefore) ? attemptsBefore : getRemainingAttempts();
   for (let i = 0; i < 20; i++) {
     await sleep(300);
-    const retryBtn = findRetryButton();
-    if (retryBtn && !retryBtn.disabled) {
-      return { status: "retry", btn: retryBtn };
-    }
     const nextBtn = findNextButton();
     if (nextBtn && !nextBtn.disabled) {
       return { status: "next", btn: nextBtn };
+    }
+    const retryBtn = findRetryButton();
+    if (retryBtn && !retryBtn.disabled) {
+      return { status: "retry", btn: retryBtn, attemptsLeft: getRemainingAttempts() };
+    }
+    // Яндекс может не показывать кнопку повтора: неверный ответ виден
+    // только по уменьшению счётчика попыток (карточка run/8, dragimage).
+    const curAttempts = getRemainingAttempts();
+    if (prevAttempts > 0 && curAttempts < prevAttempts) {
+      return { status: "retry", btn: null, attemptsLeft: curAttempts };
     }
   }
   return { status: "unknown", btn: null };
@@ -1340,13 +1908,27 @@ async function waitForSubmitResult() {
 
 // --- Главный цикл с работой над ошибками ---
 async function trySolveCurrentTask(force = false) {
-  if (isSolving) return;
+  if (isSolving) {
+    if (force && !forceRetryConsumed) {
+      pendingForceRun = true;
+    }
+    return;
+  }
+  if (!force) {
+    forceRetryConsumed = false;
+  }
   isSolving = true;
+  const __prevSolvedSig = lastSolvedSignature;
+  window.__yaAutosolverState.running = true;
+  window.__yaAutosolverState.done = false;
 
   try {
     if (location.pathname !== lastPathname) {
       lastPathname = location.pathname;
       lastSolvedSignature = null;
+      pageContinueClicks = 0;
+      window.__yaAutosolverState.lastError = null;
+      publishState();
     }
 
     const { enabled, autoSubmit, autoNext } = await chrome.storage.local.get({
@@ -1357,19 +1939,40 @@ async function trySolveCurrentTask(force = false) {
     if (!enabled && !force) return;
 
     hudApi.setStatus("Сканирую задание...", "busy");
+    const openedSpoilers = await openAllClosedSpoilers();
+    if (openedSpoilers > 0) {
+      lastSolvedSignature = null;
+    }
     let parsed = await parseTaskPage(false, false);
     if (!parsed.promptText && parsed.totalWidgets === 0) {
+      const pageBtn0 = pageContinueClicks < 3 ? findPageContinueButton() : null;
+      if (pageBtn0) {
+        pageContinueClicks++;
+        lastSolvedSignature = null;
+        forceRetryConsumed = false;
+        hudApi.setStatus("Нажимаю Продолжить...", "busy");
+        pageBtn0.scrollIntoView({ behavior: "instant", block: "center" });
+        await sleep(150);
+        dispatchFullClick(pageBtn0);
+        await sleep(900);
+        pendingForceRun = true;
+        return;
+      }
       hudApi.setStatus("Заданий не найдено", "idle");
       return;
     }
 
     const signature = getStaticPageSignature(parsed.totalWidgets);
-    if (!force && signature === lastSolvedSignature) {
+    if (!force && signature === lastSolvedSignature && !hasClosedSpoilers()) {
       hudApi.setStatus("Готов к работе", "idle");
       return;
     }
 
     if (parsed.totalWidgets === 0) {
+      if (parsed.diskUrls.length > 0) {
+        hudApi.setStatus("Нужна ссылка на Яндекс Диск (вручную)", "idle");
+        return;
+      }
       if (autoNext) {
         const nextBtn = findNextButton();
         if (nextBtn && !nextBtn.disabled) {
@@ -1379,6 +1982,19 @@ async function trySolveCurrentTask(force = false) {
           nextBtn.click();
           return;
         }
+      }
+      const pageBtn = pageContinueClicks < 3 ? findPageContinueButton() : null;
+      if (pageBtn) {
+        pageContinueClicks++;
+        lastSolvedSignature = null;
+        forceRetryConsumed = false;
+        hudApi.setStatus("Нажимаю Продолжить...", "busy");
+        pageBtn.scrollIntoView({ behavior: "instant", block: "center" });
+        await sleep(150);
+        dispatchFullClick(pageBtn);
+        await sleep(900);
+        pendingForceRun = true;
+        return;
       }
       hudApi.setStatus("Интерактивных полей нет", "idle");
       return;
@@ -1430,6 +2046,95 @@ async function trySolveCurrentTask(force = false) {
       hudApi.setStatus("Заполняю ответы...", "busy");
       await applyAnswers(parsed, ans);
 
+      // Ошибки виджетов из apply*: не даём ложному «Готово/Заполнено» затереть lastError
+      const widgetErr = String(window.__yaAutosolverState.lastError || "");
+      if (
+        widgetErr === "polylines_not_drawn" ||
+        widgetErr.startsWith("dragimage_missing") ||
+        widgetErr.startsWith("chooseimage_mismatch")
+      ) {
+        window.__yaAutosolverState.done = false;
+        publishState();
+        if (attempt < MAX_ERROR_RETRIES) {
+          previousWrongAnswers.push({
+            polylines: ans.polylines,
+            drags: ans.drags,
+            chooseImages: ans.chooseImages,
+            error: widgetErr
+          });
+          hudApi.setStatus(`Повтор (${attempt + 1}/${MAX_ERROR_RETRIES}): ${widgetErr}`, "err");
+          await sleep(600 * (attempt + 1));
+          continue;
+        }
+        hudApi.setStatus(widgetErr, "err");
+        break;
+      }
+
+      // Кодовые редакторы: нет ответа модели или не удалось применить
+      if (parsed.codeEditors?.length) {
+        const codeErr = window.__yaAutosolverState.lastError;
+        const missingCode = parsed.codeEditors.some(
+          (ed) => typeof ans.codeEditors?.[String(ed.index)] !== "string" || !ans.codeEditors[String(ed.index)].trim()
+        );
+        if (missingCode || codeErr === "code_editor_apply_failed") {
+          const errName = missingCode ? "code_editor_no_answer" : codeErr;
+          window.__yaAutosolverState.lastError = errName;
+          window.__yaAutosolverState.done = false;
+          publishState();
+          if (attempt < MAX_ERROR_RETRIES) {
+            previousWrongAnswers.push({ codeEditors: ans.codeEditors, error: errName });
+            hudApi.setStatus(`Повтор (${attempt + 1}/${MAX_ERROR_RETRIES}): ${errName}`, "err");
+            await sleep(600 * (attempt + 1));
+            continue;
+          }
+          hudApi.setStatus(errName, "err");
+          break;
+        }
+      }
+
+      // dragimage: лоток и свободные поля есть, а ходов модель не дала (карточка None)
+      const dragNoMoves = parsed.drags.some((d, dragId) => {
+        if (d.locked) return false;
+        const lockedIdx = d.lockedFieldIdx || new Set();
+        const hasFreeField = d.fields.some((_, fi) => !lockedIdx.has(fi));
+        const hasTray = (d.choiceOrigins || []).length > 0;
+        const movesForDrag = ans.drags?.[String(dragId)] ?? ans.drags?.[dragId];
+        return hasFreeField && hasTray && (!Array.isArray(movesForDrag) || movesForDrag.length === 0);
+      });
+      if (dragNoMoves) {
+        window.__yaAutosolverState.lastError = "dragimage_no_moves";
+        window.__yaAutosolverState.done = false;
+        publishState();
+        if (attempt < MAX_ERROR_RETRIES) {
+          previousWrongAnswers.push({ drags: ans.drags, error: "dragimage_no_moves" });
+          hudApi.setStatus(`Повтор (${attempt + 1}/${MAX_ERROR_RETRIES}): dragimage_no_moves`, "err");
+          await sleep(600 * (attempt + 1));
+          continue;
+        }
+        hudApi.setStatus("dragimage_no_moves", "err");
+        break;
+      }
+
+      // Проверка inline: незаблокированные поля остались пустыми (даже если модель не вернула inputs)
+      if (parsed.inputs?.length) {
+        const emptyAfterApply = parsed.inputs.some(
+          (inp) => inp && !inp.locked && String(inp.el.value || "").trim() === ""
+        );
+        if (emptyAfterApply) {
+          window.__yaAutosolverState.lastError = "inputs_empty_after_apply";
+          window.__yaAutosolverState.done = false;
+          publishState();
+          if (attempt < MAX_ERROR_RETRIES) {
+            previousWrongAnswers.push({ inputs: ans.inputs, error: "inputs_empty_after_apply" });
+            hudApi.setStatus(`Повтор (${attempt + 1}/${MAX_ERROR_RETRIES}): inputs_empty_after_apply`, "err");
+            await sleep(600 * (attempt + 1));
+            continue;
+          }
+          hudApi.setStatus("inputs_empty_after_apply", "err");
+          break;
+        }
+      }
+
       if (!autoSubmit) {
         hudApi.setStatus("Готово! Проверь ответы", "ok");
         break;
@@ -1439,12 +2144,26 @@ async function trySolveCurrentTask(force = false) {
       await sleep(400);
       const submitBtn = findSubmitButton();
       if (!submitBtn || submitBtn.disabled) {
+        const dragIncomplete = parsed.drags.some((d) => {
+          if (d.locked) return false;
+          const lockedIdx = d.lockedFieldIdx || new Set();
+          const hasFreeField = d.fields.some((_, fi) => !lockedIdx.has(fi));
+          return hasFreeField && !(d.choiceOrigins || []).length;
+        });
+        if (dragIncomplete) {
+          window.__yaAutosolverState.lastError = "dragimage_tray_empty";
+          window.__yaAutosolverState.done = false;
+          publishState();
+          hudApi.setStatus("dragimage_tray_empty", "err");
+          break;
+        }
         hudApi.setStatus("Заполнено", "ok");
         break;
       }
 
+      const attemptsBefore = getRemainingAttempts();
       submitBtn.click();
-      const result = await waitForSubmitResult();
+      const result = await waitForSubmitResult(attemptsBefore);
 
       if (result.status === "next") {
         hudApi.setStatus("Решено верно!", "ok");
@@ -1456,48 +2175,116 @@ async function trySolveCurrentTask(force = false) {
       }
 
       if (result.status === "retry") {
-        const remaining = getRemainingAttempts();
+        const remaining = Number.isFinite(result.attemptsLeft)
+          ? result.attemptsLeft
+          : getRemainingAttempts();
         console.warn(`[YU-AutoSolver] Ответ неверный. Осталось попыток: ${remaining}`);
 
-        if (attempt < MAX_ERROR_RETRIES && remaining > 0) {
-          hudApi.setStatus(`Ошибка, исправляю (попыток: ${remaining})`, "busy");
+        // Для страниц с редактором кода остаток попыток может возвращаться как 0, хотя исправление ошибок нужно продолжить
+        const isCodeTask = parsed.codeEditors?.length > 0;
+        const canRetry = attempt < MAX_ERROR_RETRIES && (remaining > 0 || isCodeTask);
+
+        if (canRetry) {
+          hudApi.setStatus(`Ошибка, исправляю (попыток: ${remaining > 0 ? remaining : '∞'})`, "busy");
+          
+          let actualCodeState = ans.codeEditors;
+          if (parsed.codeEditors?.length) {
+            const currentEditors = detectCodeMirrors();
+            actualCodeState = {};
+            for (const ed of currentEditors) {
+              actualCodeState[String(ed.index)] = getCodeMirrorValue(ed);
+            }
+          }
+
+          let testInfo = "";
+          const allCm = Array.from(document.querySelectorAll(".CodeMirror"));
+          const testCms = allCm.filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width < 120 || r.height < 80;
+          });
+          if (testCms.length) {
+            const testTexts = testCms.map((el) => getCodeMirrorValue({ cmEl: el })).filter(Boolean);
+            if (testTexts.length) {
+              testInfo = testTexts.join("\n");
+            }
+          }
+          const errPlacards = Array.from(document.querySelectorAll("[class*='error'], [class*='fail'], [class*='status'], .badge")).map(el => cleanText(el.innerText || "")).filter(t => /неверн|ошибк|fail|error/i.test(t));
+
           previousWrongAnswers.push({
             inputs: ans.inputs,
             selects: ans.selects,
             choices: ans.choices,
             macaroni: ans.macaroni,
             drags: ans.drags,
-            polylines: ans.polylines
+            polylines: ans.polylines,
+            chooseImages: ans.chooseImages,
+            codeEditors: actualCodeState,
+            actualOutput: testInfo || undefined,
+            errorPlacard: errPlacards.join("; ") || undefined,
+            error: "code_test_failed"
           });
           await sleep(400);
-          result.btn.click();
-          await sleep(900);
+          if (result.btn) {
+            result.btn.click();
+            await sleep(900);
+          }
           continue;
         }
+        window.__yaAutosolverState.lastError = "attempts_exhausted";
+        window.__yaAutosolverState.done = false;
+        publishState();
         hudApi.setStatus("Попытки закончились", "err");
         break;
       }
 
-      hudApi.setStatus("Ответ отправлен", "ok");
+      window.__yaAutosolverState.lastError = "submit_unknown";
+      window.__yaAutosolverState.done = false;
+      publishState();
+      hudApi.setStatus("submit_unknown: результат отправки не определён", "err");
       break;
     }
 
-    lastSolvedSignature = signature;
+    if (!window.__yaAutosolverState.lastError) {
+      lastSolvedSignature = signature;
+    }
   } finally {
-    isSolving = false;
+    const shouldRunPending = pendingForceRun && !forceRetryConsumed;
+    pendingForceRun = false;
+    if (shouldRunPending) {
+      forceRetryConsumed = true;
+      window.__yaAutosolverState.running = false;
+      publishState();
+      isSolving = false;
+      setTimeout(() => {
+        lastSolvedSignature = null;
+        trySolveCurrentTask(true);
+      }, 300);
+    } else {
+      if (force) forceRetryConsumed = false;
+      const statusOk =
+        window.__yaAutosolverState.lastError === null &&
+        /заполнено|готово|решено|отправлен/i.test(window.__yaAutosolverState.lastStatus || "");
+      window.__yaAutosolverState.running = false;
+      window.__yaAutosolverState.done = Boolean(
+        (lastSolvedSignature && lastSolvedSignature !== __prevSolvedSig) || statusOk
+      );
+      publishState();
+      isSolving = false;
+    }
   }
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "SOLVE_NOW") {
     lastSolvedSignature = null;
-    trySolveCurrentTask(true).then(() => sendResponse({ ok: true }));
+    forceRetryConsumed = false;
+    trySolveCurrentTask(true)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
   return false;
 });
-
-hudApi.init();
 
 let debounceTimer = null;
 const observer = new MutationObserver(() => {
@@ -1507,5 +2294,39 @@ const observer = new MutationObserver(() => {
   }, 800);
 });
 observer.observe(document.body, { childList: true, subtree: true });
+
+window.__yaAutosolverRun = () => trySolveCurrentTask(true);
+
+document.addEventListener("ya-autosolver:run", () => {
+  lastSolvedSignature = null;
+  forceRetryConsumed = false;
+  trySolveCurrentTask(true);
+});
+
+// Запасной триггер без window-хука (CSP блокирует инжект <script>):
+// внешний автоматизатор ставит document.documentElement.dataset.yaAutosolverRun = '1'
+const attrObserver = new MutationObserver((mutations) => {
+  for (const m of mutations) {
+    if (m.type === "attributes" && m.attributeName === "data-ya-autosolver-run") {
+      const val = document.documentElement.dataset.yaAutosolverRun;
+      if (val && val !== "0" && val !== "false") {
+        delete document.documentElement.dataset.yaAutosolverRun;
+        lastSolvedSignature = null;
+        forceRetryConsumed = false;
+        trySolveCurrentTask(true);
+      }
+    }
+  }
+});
+attrObserver.observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ["data-ya-autosolver-run"]
+});
+
+// Bridge без инжекта <script> (CSP Яндекса его блокирует и спамит в консоль):
+// автоматизатор работает через dataset.yaAutosolverRun и CustomEvent ya-autosolver:run.
+document.documentElement.dataset.yaAutosolverBridge = "1";
+
+publishState();
 
 setTimeout(() => trySolveCurrentTask(false), 900);

@@ -50,22 +50,50 @@ function parseJsonResponse(content) {
   }
 }
 
+function getApiKeys(rawKey) {
+  if (!rawKey) return [];
+  return String(rawKey)
+    .split(/[\n,;]+/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
 async function callLLM(cfg, messages) {
-  const maxAttempts = 4;
+  const keys = getApiKeys(cfg.apiKey);
+  if (keys.length === 0) {
+    throw new Error("Не задан API key в настройках расширения (popup).");
+  }
+  const maxAttempts = Math.max(4, keys.length * 2);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const res = await fetch(cfg.apiUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${cfg.apiKey}`
-      },
-      body: JSON.stringify({
-        model: cfg.model,
-        temperature: 0,
-        messages
-      })
-    });
+    const currentKey = keys[(attempt - 1) % keys.length];
+    let res;
+    const controller = new AbortController();
+    const timeoutTimer = setTimeout(() => controller.abort(), 60000);
+    try {
+      res = await fetch(cfg.apiUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${currentKey}`
+        },
+        body: JSON.stringify({
+          model: cfg.model,
+          temperature: 0,
+          messages
+        }),
+        signal: controller.signal
+      });
+    } catch (err) {
+      clearTimeout(timeoutTimer);
+      if (attempt < maxAttempts) {
+        const delayMs = keys.length > 1 ? 600 : attempt * 2500;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw new Error(`Сеть/API недоступны после ${maxAttempts} попыток: ${String(err?.message || err)}`);
+    }
+    clearTimeout(timeoutTimer);
 
     if (res.ok) {
       const json = await res.json();
@@ -76,7 +104,8 @@ async function callLLM(cfg, messages) {
 
     const body = await res.text();
     if ((res.status === 503 || res.status === 429) && attempt < maxAttempts) {
-      await new Promise((r) => setTimeout(r, attempt * 2500));
+      const delayMs = keys.length > 1 ? 600 : attempt * 2500;
+      await new Promise((r) => setTimeout(r, delayMs));
       continue;
     }
 
@@ -95,6 +124,10 @@ async function solveUnifiedTask({ promptText, images, previousWrongAnswers }) {
     "- Для сложения и вычитания в двоичной/восьмеричной/шестнадцатеричной системах ОБЯЗАТЕЛЬНО переведи оба числа в десятичную систему, выполни действие в десятичной, переведи результат обратно и проверь обратным действием (разность + вычитаемое = уменьшаемое).",
     "- На изображениях DRAG_* красными рамками и метками F0, F1... отмечены слоты, куда класть плитки, а синими метками C0, C1... — плитки в лотке. Плитки из стопок можно перетаскивать в несколько слотов.",
     "- На изображениях POLY_* красными прямоугольниками с подписями P0, P1... отмечены кликабельные области вершин/пинов (индексация с нуля). Если у блока две области (верхняя и нижняя), соединяй верхнюю с родителем, а нижнюю — с потомками.",
+    "- На изображениях CHOOSE_IMG_* синими рамками и метками H0, H1... отмечены кликабельные области (HitArea) на картинке. Верни массив индексов нужных областей в поле \"chooseImages\".",
+    "- Для заданий с редактором кода [CODE_k] верни в поле \"codeEditors\" ПОЛНЫЙ текст кода после правок по инструкции построчно, сохранив нетронутые строки стартера как есть, БЕЗ markdown-обёртки кода. Язык определяй по стартеру и инструкции, а не по классу редактора.",
+    "- ВАЖНО ДЛЯ PYTHON В РЕДАКТОРЕ КОДА: Не используй sys.stdin.read() или sys.stdin.readlines() без предварительной проверки или явного указания (в этом тренажёре stdin часто пустой и даёт пустой вывод []), а читай входные данные построчно через вызовы input() или цикл (например, for _ in range(N): ... или в цикле while True: try: line = input() except EOFError: break ...).",
+    "- Задания типа [DISKURL_*] требуют реальной ссылки на файл пользователя на Яндекс Диске — НЕ выдумывай ссылку.",
     "ЕСЛИ ЭТО ПОВТОРНАЯ ПОПЫТКА ПОСЛЕ ОШИБКИ:",
     "- Поля с пометкой [УЖЕ ВЕРНО И ЗАБЛОКИРОВАНО] проверены системой и гарантированно правильные — опирайся на них как на верные промежуточные результаты и не меняй.",
     "- Поля с пометкой [БЫЛО ВВЕДЕНО: ... — ОШИБКА, ИСПРАВЬ] содержали неверный ответ — найди причину ошибки и исправь.",
@@ -111,7 +144,9 @@ async function solveUnifiedTask({ promptText, images, previousWrongAnswers }) {
     '  "choices": { "0": [2] },',
     '  "macaroni": { "0": [[0, 1], [1, 2]] },',
     '  "drags": { "0": [{"choice": 0, "field": 0}] },',
-    '  "polylines": { "0": [[0, 1], [0, 3]] }',
+    '  "polylines": { "0": [[0, 1], [0, 3]] },',
+    '  "chooseImages": { "0": [0, 1] },',
+    '  "codeEditors": { "0": "полный код редактора 0" }',
     "}",
     "Пояснение по полям:",
     "- inputs: словарь «номер IN_k (строкой)» -> точный ответ для ввода в поле.",
@@ -119,7 +154,9 @@ async function solveUnifiedTask({ promptText, images, previousWrongAnswers }) {
     "- choices: словарь «номер CHOICE_k» -> массив индексов правильных вариантов.",
     "- macaroni: словарь «номер MAC_k» -> массив пар [индекс_слева, индекс_справа].",
     "- drags: словарь «номер DRAG_k» -> массив ходов {\"choice\": индекс_C, \"field\": индекс_F}.",
-    "- polylines: словарь «номер POLY_k» -> массив пар числовых индексов [a, b] (от 0 до N-1 для точек P0..P{N-1})."
+    "- polylines: словарь «номер POLY_k» -> массив пар числовых индексов [a, b] (от 0 до N-1 для точек P0..P{N-1}).",
+    "- chooseImages: словарь «номер CHOOSE_IMG_k» -> массив индексов кликабельных областей [0, 1, ...] (H0..H{N-1}).",
+    "- codeEditors: словарь «номер CODE_k (строкой)» -> полный текст кода редактора после правок."
   ].join("\n");
 
   const userContent = [{ type: "text", text: promptText }];
