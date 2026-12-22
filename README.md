@@ -73,7 +73,7 @@
 
 1. Скачайте репозиторий (**Code → Download ZIP**) или склонируйте его:
    ```bash
-   git clone [https://github.com/Zerckalo/YAKALL.git](https://github.com/Zerckalo/YAKALL.git)
+   git clone https://github.com/Zerckalo/YAKALL.git
    ```
 2. Откройте страницу расширений в браузере:
    - Chrome / Edge / Brave: `chrome://extensions`
